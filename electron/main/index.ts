@@ -1,4 +1,4 @@
-import { app, globalShortcut, ipcMain, Notification, screen } from 'electron';
+import { app, globalShortcut, ipcMain, Notification, powerMonitor, screen } from 'electron';
 import type {
   AIProviderId,
   AnimationState,
@@ -41,6 +41,62 @@ let proactiveTimer: NodeJS.Timeout | null = null;
 let frozenCapture: { dataUrl: string; display: Electron.Display } | null = null;
 let pendingRegionResult: CaptureResult | null = null;
 let emergencyHidden = false;
+let recovering = false;
+let recoveryTimers: NodeJS.Timeout[] = [];
+
+function clearRecoveryTimers(): void {
+  for (const t of recoveryTimers) clearTimeout(t);
+  recoveryTimers = [];
+}
+
+async function recoverAfterSleep(forceRecreate = false, reason = 'resume'): Promise<void> {
+  if (recovering) return;
+  recovering = true;
+  try {
+    const s = db.getSettings();
+    registerShortcuts();
+
+    if (emergencyHidden) {
+      return;
+    }
+
+    const healthy = forceRecreate ? false : await windows.checkCompanionHealth(1600);
+    if (!healthy) {
+      db.recordError('power', `Recreating companion windows after ${reason}`, 'info');
+      windows.recreateCompanionWindow(s);
+      windows.recreateMenuWindow();
+      setTimeout(() => {
+        if (!emergencyHidden) {
+          windows.broadcast('mood:changed', moodEngine.getSnapshot());
+          windows.broadcast('settings:changed', db.getSettings());
+          const latest = monitor.getLatest();
+          if (latest) windows.broadcast('system:status', latest);
+        }
+      }, 600);
+    } else {
+      windows.reassertCompanionOnDisplays(s);
+      if (windows.menuWin && !windows.menuWin.isDestroyed() && windows.menuWin.webContents.isCrashed()) {
+        windows.recreateMenuWindow();
+      }
+      windows.broadcast('mood:changed', moodEngine.getSnapshot());
+      const latest = monitor.getLatest();
+      if (latest) windows.broadcast('system:status', latest);
+    }
+  } catch (err) {
+    db.recordError('power', `Recovery error (${reason}): ${String(err)}`);
+  } finally {
+    recovering = false;
+  }
+}
+
+function scheduleSleepRecovery(reason: string): void {
+  clearRecoveryTimers();
+  // First quick recovery + secondary check because Windows 11 Modern Standby often resets GPU 1-2s post-wake
+  recoveryTimers.push(
+    setTimeout(() => void recoverAfterSleep(false, reason), 900),
+    setTimeout(() => void recoverAfterSleep(false, `${reason}-verify`), 3200),
+  );
+}
 
 function emitBubble(text: string, tone: BubbleMessage['tone'] = 'info', durationMs = 5500): void {
   const bubble: BubbleMessage = {
@@ -407,6 +463,10 @@ function registerIpc(): void {
     win.setBounds({ x: clamped.x, y: clamped.y, width: b.width, height: b.height });
   });
 
+  ipcMain.on('companion:requestRecovery', (_evt, reason?: string) => {
+    void recoverAfterSleep(true, reason || 'renderer-request');
+  });
+
   ipcMain.handle('companion:finishDrag', () => {
     const win = windows.companionWin;
     if (!win || win.isDestroyed()) return { x: 0, y: 0 };
@@ -563,6 +623,9 @@ app.whenReady().then(async () => {
   credentials = new CredentialStore(userData);
   ai = new AIService(credentials);
   windows = new WindowManager();
+  windows.setRecoveryHandler((reason) => {
+    void recoverAfterSleep(true, reason);
+  });
 
   moodEngine = new BatteryMoodEngine(
     (snapshot) => {
@@ -658,6 +721,34 @@ app.whenReady().then(async () => {
   registerShortcuts();
   scheduleProactiveTimer();
 
+  // Sleep / Modern Standby / GPU reset / Monitor change auto-recovery
+  powerMonitor.on('suspend', () => {
+    clearRecoveryTimers();
+    windows.closeMenu();
+  });
+  powerMonitor.on('resume', () => {
+    scheduleSleepRecovery('resume');
+  });
+  powerMonitor.on('unlock-screen', () => {
+    scheduleSleepRecovery('unlock-screen');
+  });
+  app.on('child-process-gone', (_evt, details) => {
+    if (details.type === 'GPU') {
+      clearRecoveryTimers();
+      recoveryTimers.push(
+        setTimeout(() => void recoverAfterSleep(true, `gpu-gone:${details.reason}`), 800),
+      );
+    }
+  });
+  const handleDisplayChange = () => {
+    if (!emergencyHidden) {
+      windows.reassertCompanionOnDisplays(db.getSettings());
+    }
+  };
+  screen.on('display-metrics-changed', handleDisplayChange);
+  screen.on('display-added', handleDisplayChange);
+  screen.on('display-removed', handleDisplayChange);
+
   // Gentle welcome bubble on first launch
   setTimeout(() => {
     const s = db.getSettings();
@@ -683,6 +774,7 @@ app.whenReady().then(async () => {
 });
 
 app.on('will-quit', () => {
+  clearRecoveryTimers();
   globalShortcut.unregisterAll();
   if (proactiveTimer) clearInterval(proactiveTimer);
   monitor?.stop();

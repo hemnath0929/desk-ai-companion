@@ -258,6 +258,7 @@ export interface CompanionAPI {
   finishCompanionDrag: () => Promise<{ x: number; y: number }>;
   getCursorPosition: () => Promise<{ x: number; y: number; bounds: { x: number; y: number; width: number; height: number } }>;
   onResetInteraction: (cb: () => void) => () => void;
+  requestRecovery: (reason?: string) => void;
   openMenu: () => void;
   closeMenu: () => void;
   openPanel: (tab?: PanelTab, initialPrompt?: string) => void;

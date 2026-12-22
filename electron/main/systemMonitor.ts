@@ -125,13 +125,22 @@ export class SystemMonitor {
       void this.pollSensors();
     });
     powerMonitor.on('resume', () => {
-      void this.pollSensors();
+      this.prevCpu = readCpuTimes();
+      setTimeout(() => void this.pollSensors(), 800);
     });
   }
 
+  private polling = false;
+
   private async pollSensors(): Promise<void> {
-    this.lastSensors = await queryWindowsSensors();
-    this.emitMetrics();
+    if (this.polling) return;
+    this.polling = true;
+    try {
+      this.lastSensors = await queryWindowsSensors();
+      this.emitMetrics();
+    } finally {
+      this.polling = false;
+    }
   }
 
   private computeCpuPercent(): number {

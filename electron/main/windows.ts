@@ -36,6 +36,11 @@ export class WindowManager {
   private hiddenForCapture = { companion: false, menu: false, panel: false };
   private lastMenuBlurAt = 0;
   private alwaysOnDisplay = true;
+  private onNeedsRecovery: ((reason: string) => void) | null = null;
+
+  setRecoveryHandler(handler: (reason: string) => void): void {
+    this.onNeedsRecovery = handler;
+  }
 
   private rearmCompanion(): void {
     const comp = this.companionWin;
@@ -127,11 +132,86 @@ export class WindowManager {
     });
 
     win.on('closed', () => {
-      this.companionWin = null;
+      if (this.companionWin === win) this.companionWin = null;
+    });
+    win.webContents.on('render-process-gone', (_e, details) => {
+      if (!this.isQuitting && this.companionWin === win) {
+        this.onNeedsRecovery?.(`companion-render-gone:${details.reason}`);
+      }
+    });
+    win.on('unresponsive', () => {
+      if (!this.isQuitting && this.companionWin === win) {
+        this.onNeedsRecovery?.('companion-unresponsive');
+      }
     });
 
     this.companionWin = win;
     return win;
+  }
+
+  recreateCompanionWindow(settings: AppSettings): BrowserWindow {
+    if (this.companionWin) {
+      const old = this.companionWin;
+      this.companionWin = null;
+      if (!old.isDestroyed()) {
+        old.removeAllListeners();
+        old.webContents.removeAllListeners('render-process-gone');
+        old.destroy();
+      }
+    }
+    return this.createCompanionWindow(settings);
+  }
+
+  recreateMenuWindow(): void {
+    if (this.menuWin) {
+      const old = this.menuWin;
+      this.menuWin = null;
+      if (!old.isDestroyed()) {
+        old.removeAllListeners();
+        old.webContents.removeAllListeners('render-process-gone');
+        old.destroy();
+      }
+    }
+    this.precreateMenuWindow();
+  }
+
+  reassertCompanionOnDisplays(settings: AppSettings): void {
+    this.alwaysOnDisplay = settings.alwaysOnDisplay;
+    const win = this.companionWin;
+    if (!win || win.isDestroyed()) return;
+    const { width, height } = this.getCompanionDimensions(settings.characterSize);
+    const b = win.getBounds();
+    const clamped = this.clampToDisplays(b.x, b.y, width, height);
+    win.setBounds({ x: clamped.x, y: clamped.y, width, height });
+    if (settings.alwaysOnDisplay) {
+      win.setAlwaysOnTop(true, 'screen-saver');
+    }
+    if (settings.companionVisible && !win.isVisible()) {
+      win.showInactive();
+    }
+    win.webContents.send('companion:resetInteraction');
+  }
+
+  async checkCompanionHealth(timeoutMs = 1600): Promise<boolean> {
+    const win = this.companionWin;
+    if (!win || win.isDestroyed() || win.webContents.isCrashed()) return false;
+    let timer: NodeJS.Timeout | null = null;
+    try {
+      const result = await Promise.race([
+        win.webContents.executeJavaScript(
+          'window.__companionHealth ? window.__companionHealth() : { ok: true, contextLost: false }',
+          true,
+        ) as Promise<{ ok: boolean; contextLost: boolean }>,
+        new Promise<{ ok: boolean; contextLost: boolean }>((_, reject) => {
+          timer = setTimeout(() => reject(new Error('health-timeout')), timeoutMs);
+        }),
+      ]);
+      return Boolean(result && result.ok && !result.contextLost);
+    } catch {
+      return false;
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
   }
 
   applyCompanionSettings(settings: AppSettings): void {
@@ -229,8 +309,13 @@ export class WindowManager {
       this.rearmCompanion();
     });
     win.on('closed', () => {
-      this.menuWin = null;
+      if (this.menuWin === win) this.menuWin = null;
       this.rearmCompanion();
+    });
+    win.webContents.on('render-process-gone', () => {
+      if (!this.isQuitting && this.menuWin === win) {
+        this.menuWin = null;
+      }
     });
 
     this.menuWin = win;
@@ -320,8 +405,15 @@ export class WindowManager {
       this.rearmCompanion();
     });
     win.on('closed', () => {
-      this.panelWin = null;
+      if (this.panelWin === win) this.panelWin = null;
       this.rearmCompanion();
+    });
+    win.webContents.on('render-process-gone', () => {
+      if (!this.isQuitting && this.panelWin === win) {
+        const old = win;
+        this.panelWin = null;
+        if (!old.isDestroyed()) old.destroy();
+      }
     });
 
     this.panelWin = win;

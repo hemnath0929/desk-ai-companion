@@ -73,6 +73,7 @@ const api: CompanionAPI = {
   finishCompanionDrag: () => ipcRenderer.invoke('companion:finishDrag'),
   getCursorPosition: () => ipcRenderer.invoke('companion:cursorPos'),
   onResetInteraction: (cb: () => void) => subscribe<void>('companion:resetInteraction', () => cb()),
+  requestRecovery: (reason?: string) => ipcRenderer.send('companion:requestRecovery', reason),
   openMenu: () => ipcRenderer.send('menu:open'),
   closeMenu: () => ipcRenderer.send('menu:close'),
   openPanel: (tab?: PanelTab, initialPrompt?: string) =>

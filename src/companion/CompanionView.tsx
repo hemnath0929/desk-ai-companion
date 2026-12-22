@@ -13,6 +13,9 @@ export const CompanionView: React.FC = () => {
   const sfxRef = useRef<SoundFX | null>(null);
   const settingsRef = useRef<AppSettings | null>(null);
   const ignoringMouseRef = useRef<boolean>(true);
+  const syncingRef = useRef<boolean>(false);
+  const syncStartedAtRef = useRef<number>(0);
+  const recoveryTimerRef = useRef<number | null>(null);
   const emoteIndexRef = useRef<number>(0);
   const lastLeftDownRef = useRef<{ time: number; x: number; y: number }>({
     time: 0,
@@ -62,6 +65,11 @@ export const CompanionView: React.FC = () => {
   };
 
   const syncFromCursor = async (forceIpc = false) => {
+    const now = Date.now();
+    // Prevent overlapping IPC calls from piling up during sleep/suspend
+    if (syncingRef.current && now - syncStartedAtRef.current < 1500) return;
+    syncingRef.current = true;
+    syncStartedAtRef.current = now;
     const api = window.companionAPI;
     try {
       const { x, y, bounds } = await api.getCursorPosition();
@@ -103,6 +111,8 @@ export const CompanionView: React.FC = () => {
       }
     } catch {
       // Ignore transient IPC race during shutdown
+    } finally {
+      syncingRef.current = false;
     }
   };
 
@@ -150,8 +160,22 @@ export const CompanionView: React.FC = () => {
     sfxRef.current = sfx;
 
     if (!mountRef.current) return;
-    const scene = new AxolotlScene(mountRef.current);
+    const scene = new AxolotlScene(mountRef.current, undefined, () => {
+      // If WebGL context does not restore quickly after laptop sleep, ask main process to rebuild window
+      if (recoveryTimerRef.current) window.clearTimeout(recoveryTimerRef.current);
+      recoveryTimerRef.current = window.setTimeout(() => {
+        if (sceneRef.current?.isContextLost()) {
+          api.requestRecovery('webgl-context-lost');
+        }
+      }, 1500);
+    });
     sceneRef.current = scene;
+
+    // Expose tiny health check hook so main process can detect lost WebGL / stalled rAF after resume
+    (window as unknown as { __companionHealth?: () => { contextLost: boolean; ok: boolean } }).__companionHealth = () => ({
+      contextLost: scene.isContextLost(),
+      ok: scene.ensureAlive(),
+    });
 
     const applySettings = (s: AppSettings) => {
       settingsRef.current = s;
@@ -187,7 +211,12 @@ export const CompanionView: React.FC = () => {
       dragRef.current.active = false;
       dragRef.current.mode = 'none';
       dragRef.current.moved = false;
+      syncingRef.current = false;
       setDragModeUI('none');
+      if (sceneRef.current && !sceneRef.current.ensureAlive()) {
+        api.requestRecovery('reset-context-lost');
+        return;
+      }
       void syncFromCursor(true);
     });
 
@@ -245,6 +274,8 @@ export const CompanionView: React.FC = () => {
       window.removeEventListener('resize', onResize);
       window.clearInterval(cursorTimer);
       if (bubbleTimerRef.current) window.clearTimeout(bubbleTimerRef.current);
+      if (recoveryTimerRef.current) window.clearTimeout(recoveryTimerRef.current);
+      delete (window as unknown as { __companionHealth?: unknown }).__companionHealth;
       unsubSettings();
       unsubMood();
       unsubBubble();

@@ -22,6 +22,8 @@ export class AxolotlScene {
   private rafId: number | null = null;
   private lastTs = 0;
   private disposed = false;
+  private contextLost = false;
+  private onContextLost?: () => void;
   private desiredState: AnimationState = 'IDLE';
   private desiredSpeed = 1.0;
   private rotationRad = (45 * Math.PI) / 180;
@@ -31,7 +33,12 @@ export class AxolotlScene {
   private tmpVec = new THREE.Vector3();
   private worldUp = new THREE.Vector3(0, 1, 0);
 
-  constructor(private container: HTMLElement, onLoaded?: () => void) {
+  constructor(
+    private container: HTMLElement,
+    onLoaded?: () => void,
+    onContextLost?: () => void,
+  ) {
+    this.onContextLost = onContextLost;
     const width = container.clientWidth || 270;
     const height = container.clientHeight || 240;
 
@@ -50,6 +57,10 @@ export class AxolotlScene {
     this.renderer.toneMapping = THREE.NoToneMapping;
 
     container.appendChild(this.renderer.domElement);
+
+    // Handle GPU reset / WebGL context loss across laptop sleep & Modern Standby
+    this.renderer.domElement.addEventListener('webglcontextlost', this.handleContextLost, false);
+    this.renderer.domElement.addEventListener('webglcontextrestored', this.handleContextRestored, false);
 
     this.scene = new THREE.Scene();
 
@@ -313,8 +324,55 @@ export class AxolotlScene {
     this.renderer.setSize(w, h);
   }
 
+  private handleContextLost = (e: Event): void => {
+    e.preventDefault();
+    this.contextLost = true;
+    if (this.rafId !== null) {
+      cancelAnimationFrame(this.rafId);
+      this.rafId = null;
+    }
+    this.onContextLost?.();
+  };
+
+  private handleContextRestored = (): void => {
+    this.contextLost = false;
+    this.skinCache.forEach((tex) => {
+      tex.needsUpdate = true;
+    });
+    this.materials.forEach((m) => {
+      m.needsUpdate = true;
+    });
+    this.lastTs = performance.now();
+    if (!this.disposed && this.rafId === null) {
+      this.animate(this.lastTs);
+    }
+  };
+
+  isContextLost(): boolean {
+    if (this.contextLost) return true;
+    try {
+      const gl = this.renderer.getContext();
+      return Boolean(gl && gl.isContextLost());
+    } catch {
+      return true;
+    }
+  }
+
+  /**
+   * Ensures the animation loop is alive and resets frame delta after sleep/resume.
+   */
+  ensureAlive(): boolean {
+    if (this.disposed) return false;
+    if (this.isContextLost()) return false;
+    this.lastTs = performance.now();
+    if (this.rafId === null) {
+      this.animate(this.lastTs);
+    }
+    return true;
+  }
+
   private animate = (ts: number): void => {
-    if (this.disposed) return;
+    if (this.disposed || this.contextLost) return;
     this.rafId = requestAnimationFrame(this.animate);
     const dt = Math.min(0.05, Math.max(0.001, (ts - this.lastTs) / 1000));
     this.lastTs = ts;
@@ -327,6 +385,8 @@ export class AxolotlScene {
   dispose(): void {
     this.disposed = true;
     if (this.rafId !== null) cancelAnimationFrame(this.rafId);
+    this.renderer.domElement.removeEventListener('webglcontextlost', this.handleContextLost, false);
+    this.renderer.domElement.removeEventListener('webglcontextrestored', this.handleContextRestored, false);
     this.particles.dispose();
     this.skinCache.forEach((t) => t.dispose());
     this.skinCache.clear();
